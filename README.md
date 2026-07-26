@@ -21,11 +21,22 @@ Host packages: `qemu` / `libvirt` / `virt-install` / `xorriso` / `wget` / `opens
 
 ## Install
 
+No installation needed — clone and run the scripts directly:
+
 ```bash
 git clone https://github.com/AlejandroCampoy/libvirt-simple.git
 cd libvirt-simple
-ln -s "$PWD"/vm-* ~/.local/bin/    # make sure ~/.local/bin is in your PATH
+./vm-create node1 2 2048 20
 ```
+
+Optionally, install them into your PATH to use them from anywhere:
+
+```bash
+make install      # symlinks vm-* into ~/.local/bin (override with BIN_DIR=...)
+make uninstall    # removes the symlinks
+```
+
+See [INSTALL.md](INSTALL.md) for the full host setup (packages, libvirt group, firewall).
 
 ## Commands
 
