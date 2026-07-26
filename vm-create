@@ -1,0 +1,122 @@
+#!/bin/bash
+# vm-create: crea una VM Ubuntu 24.04 headless con cloud-init y SSH key inyectada
+# Uso: vm-create <name> [vcpus] [memory_mb] [disk_gb]
+# Ejemplo: vm-create node1 2 2048 20
+#          vm-create node2 2 2048 20
+
+set -euo pipefail
+
+# ---------------------------- Args & defaults ---------------------------- #
+NAME="${1:?Uso: vm-create <name> [vcpus] [memory_mb] [disk_gb]}"
+VCPUS="${2:-2}"
+MEMORY="${3:-2048}"
+DISK_GB="${4:-20}"
+
+# ---------------------------- Config paths ------------------------------- #
+IMG_DIR="/var/lib/libvirt/images"
+BASE_IMG="$IMG_DIR/ubuntu-24.04-server-cloudimg-amd64.img"
+CLOUD_IMG_URL="https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+SSH_PUB_KEY="${SSH_PUB_KEY:-$HOME/.ssh/id_ed25519.pub}"
+USER_NAME="${VM_USER:-alejandro}"
+
+# ---------------------------- Preflight checks --------------------------- #
+if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
+  : # OK, no existe
+else
+  echo "ERROR: La VM '$NAME' ya existe. Usa 'vm-destroy $NAME' primero." >&2
+  exit 1
+fi
+
+if [[ ! -f "$SSH_PUB_KEY" ]]; then
+  echo "ERROR: No se encontró clave SSH pública en $SSH_PUB_KEY" >&2
+  exit 1
+fi
+
+# ---------------------------- Download base image ----------------------- #
+if [[ ! -f "$BASE_IMG" ]]; then
+  echo "Descargando Ubuntu Cloud Image (solo la primera vez, ~600 MB)..."
+  sudo wget -q "$CLOUD_IMG_URL" -O "$BASE_IMG"
+  sudo chown libvirt-qemu:libvirt-qemu "$BASE_IMG"
+fi
+
+# ---------------------------- Create disk (copy-on-write) --------------- #
+DISK="$IMG_DIR/${NAME}.qcow2"
+echo "Creando disco para $NAME ($DISK_GB GB)..."
+sudo cp --reflink=auto "$BASE_IMG" "$DISK"
+sudo chown libvirt-qemu:libvirt-qemu "$DISK"
+sudo qemu-img resize "$DISK" "${DISK_GB}G"
+
+# ---------------------------- Create cloud-init seed ------------------- #
+TMPDIR=$(mktemp -d)
+trap 'rm -rf "$TMPDIR"' EXIT
+
+PUBKEY=$(cat "$SSH_PUB_KEY")
+
+cat > "$TMPDIR/user-data" <<EOF
+#cloud-config
+users:
+  - name: $USER_NAME
+    groups: [docker]
+    ssh_authorized_keys:
+      - $PUBKEY
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+
+ssh_pwauth: false
+chpasswd:
+  expire: false
+
+packages:
+  - qemu-guest-agent
+  - curl
+  - ca-certificates
+  - docker.io
+
+runcmd:
+  - systemctl enable --now qemu-guest-agent
+EOF
+
+cat > "$TMPDIR/meta-data" <<EOF
+instance-id: $NAME
+local-hostname: $NAME
+EOF
+
+# Crear ISO seed cloud-init con xorriso
+SEED="$IMG_DIR/${NAME}-seed.iso"
+SEED_TMP="$TMPDIR/${NAME}-seed.iso"
+xorriso -as mkisofs -rock -joliet -volid cidata \
+  -output "$SEED_TMP" \
+  "$TMPDIR/user-data" "$TMPDIR/meta-data" 2>&1 | tail -1
+sudo cp "$SEED_TMP" "$SEED"
+sudo chown libvirt-qemu:libvirt-qemu "$SEED"
+
+# ---------------------------- Launch VM ------------------------------- #
+echo "Lanzando VM '$NAME'..."
+virt-install \
+  --name "$NAME" \
+  --os-variant ubuntu24.04 \
+  --vcpus "$VCPUS" --memory "$MEMORY" \
+  --disk "path=$DISK,bus=virtio" \
+  --disk "path=$SEED,device=cdrom" \
+  --network network=default \
+  --import --noautoconsole
+
+# ---------------------------- Show IP ------------------------------- #
+echo ""
+echo "VM '$NAME' arrancando. Esperando IP..."
+for i in $(seq 1 30); do
+  IP=$(virsh domifaddr "$NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1 || true)
+  if [[ -n "$IP" ]]; then
+    echo ""
+    echo "✓ $NAME lista en $IP"
+    echo "  ssh $USER_NAME@$IP"
+    echo ""
+    echo "  Espera ~30s para que cloud-init termine."
+    exit 0
+  fi
+  sleep 2
+done
+
+echo "No se pudo obtener IP en 60s. Revisa con: virsh domifaddr $NAME" >&2
+echo "Puede que cloud-init tarde más; prueba: ssh $USER_NAME@<ip> en 1-2 min." >&2
+exit 0

@@ -1,0 +1,25 @@
+#!/bin/bash
+# vm-list: lista VMs, sus IPs y estado
+# Uso: vm-list
+
+set -euo pipefail
+
+VMS=$(virsh list --all --name 2>/dev/null || true)
+
+if [[ -z "$VMS" ]]; then
+  echo "No hay VMs definidas."
+  exit 0
+fi
+
+printf "%-12s %-10s %-15s %s\n" "NOMBRE" "ESTADO" "IP" "SSH"
+printf "%-12s %-10s %-15s %s\n" "------" "------" "----" "---"
+
+while IFS= read -r name; do
+  [[ -z "$name" ]] && continue
+  state=$(virsh domstate "$name" 2>/dev/null || echo "?")
+  ip=$(virsh domifaddr "$name" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1 || true)
+  [[ -z "$ip" ]] && ip="-"
+  ssh_cmd="-"
+  [[ -n "$ip" && "$ip" != "-" ]] && ssh_cmd="ssh alejandro@$ip"
+  printf "%-12s %-10s %-15s %s\n" "$name" "$state" "$ip" "$ssh_cmd"
+done <<< "$VMS"

@@ -1,0 +1,29 @@
+#!/bin/bash
+# vm-ssh: conecta por SSH a una VM por nombre
+# Uso: vm-ssh <name>
+
+set -euo pipefail
+
+NAME="${1:?Uso: vm-ssh <name>}"
+
+if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
+  echo "La VM '$NAME' no existe. Usa 'vm-list' para ver las disponibles." >&2
+  exit 1
+fi
+
+STATE=$(virsh domstate "$NAME" 2>/dev/null || echo "?")
+if [[ "$STATE" != "running" ]]; then
+  echo "La VM '$NAME' no está corriendo (estado: $STATE)." >&2
+  echo "Arráncala con: virsh start $NAME" >&2
+  exit 1
+fi
+
+IP=$(virsh domifaddr "$NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1 || true)
+
+if [[ -z "$IP" ]]; then
+  echo "No se pudo obtener IP para '$NAME'. ¿Cloud-init aún terminando?" >&2
+  exit 1
+fi
+
+echo "Conectando a $NAME ($IP)..."
+exec ssh "alejandro@$IP"

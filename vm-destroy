@@ -1,0 +1,24 @@
+#!/bin/bash
+# vm-destroy: borra una VM y todos sus discos
+# Uso: vm-destroy <name>
+
+set -euo pipefail
+
+NAME="${1:?Uso: vm-destroy <name>}"
+
+if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
+  echo "La VM '$NAME' no existe." >&2
+  exit 1
+fi
+
+echo "Deteniendo '$NAME'..."
+virsh destroy "$NAME" 2>/dev/null || true
+
+echo "Eliminando VM y discos..."
+virsh undefine "$NAME" --remove-all-storage 2>/dev/null || true
+
+# Limpiar seed ISO residual si existe
+SEED="/var/lib/libvirt/images/${NAME}-seed.iso"
+[[ -f "$SEED" ]] && sudo rm -f "$SEED"
+
+echo "✓ '$NAME' eliminada."
