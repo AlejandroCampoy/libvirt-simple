@@ -5,11 +5,15 @@
 set -euo pipefail
 
 NAME="${1:?Uso: vm-destroy <name>}"
+NET="${VM_NETWORK:-default}"
 
 if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
   echo "La VM '$NAME' no existe." >&2
   exit 1
 fi
+
+# Recoger la MAC antes de undefine (desaparece con el dominio)
+MAC=$(virsh dumpxml "$NAME" 2>/dev/null | awk -F"'" '/<mac / {print $2; exit}' | tr 'A-F' 'a-f' || true)
 
 echo "Deteniendo '$NAME'..."
 virsh destroy "$NAME" 2>/dev/null || true
@@ -20,5 +24,12 @@ virsh undefine "$NAME" --remove-all-storage 2>/dev/null || true
 # Limpiar seed ISO residual si existe
 SEED="/var/lib/libvirt/images/${NAME}-seed.iso"
 [[ -f "$SEED" ]] && sudo rm -f "$SEED"
+
+# Eliminar la reserva DHCP estática de la red, si existe
+if [[ -n "$MAC" ]] && virsh net-dumpxml "$NET" 2>/dev/null | grep -q "mac='$MAC'"; then
+  echo "Eliminando reserva DHCP estática para $MAC de la red '$NET'..."
+  virsh net-update "$NET" delete ip-dhcp-host \
+    "<host mac='$MAC'/>" --live --config >/dev/null 2>&1 || true
+fi
 
 echo "✓ '$NAME' eliminada."

@@ -102,6 +102,6 @@ docker swarm init --advertise-addr <node1-ip>
 
 ## Notes
 
-- VMs get DHCP addresses on `192.168.122.0/24`; an IP can change if a VM is rebooted with `virsh reboot`/`destroy`+`start` (a changed manager IP breaks a Swarm lab — use `vm-start` to preserve the IP, or recreate the VM / pin static DHCP leases if you need permanence).
+- VMs get DHCP addresses on `192.168.122.0/24`. Since `vm-create` adds a static DHCP reservation (MAC → IP) to the `default` network right after first boot, **each VM keeps its IP across reboots** — use `vm-start` (instead of bare `virsh start`) to start a shut-off VM and keep the same address. Reservations are removed automatically by `vm-destroy`.
 - First boot takes ~1–2 minutes while cloud-init installs packages.
 - All VMs are headless (no graphical console needed); inspect one anytime with `virsh console <name>`.

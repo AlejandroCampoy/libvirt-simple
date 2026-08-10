@@ -18,6 +18,7 @@ BASE_IMG="$IMG_DIR/ubuntu-24.04-server-cloudimg-amd64.img"
 CLOUD_IMG_URL="https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
 SSH_PUB_KEY="${SSH_PUB_KEY:-$HOME/.ssh/id_ed25519.pub}"
 USER_NAME="${VM_USER:-alejandro}"
+NET="${VM_NETWORK:-default}"
 
 # ---------------------------- Preflight checks --------------------------- #
 if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
@@ -98,7 +99,7 @@ virt-install \
   --vcpus "$VCPUS" --memory "$MEMORY" \
   --disk "path=$DISK,bus=virtio" \
   --disk "path=$SEED,device=cdrom" \
-  --network network=default \
+  --network network="$NET" \
   --import --noautoconsole
 
 # ---------------------------- Show IP ------------------------------- #
@@ -107,16 +108,37 @@ echo "VM '$NAME' arrancando. Esperando IP..."
 for i in $(seq 1 30); do
   IP=$(virsh domifaddr "$NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1 || true)
   if [[ -n "$IP" ]]; then
-    echo ""
-    echo "✓ $NAME lista en $IP"
-    echo "  ssh $USER_NAME@$IP"
-    echo ""
-    echo "  Espera ~30s para que cloud-init termine."
-    exit 0
+    break
   fi
   sleep 2
 done
 
-echo "No se pudo obtener IP en 60s. Revisa con: virsh domifaddr $NAME" >&2
-echo "Puede que cloud-init tarde más; prueba: ssh $USER_NAME@<ip> en 1-2 min." >&2
+if [[ -z "$IP" ]]; then
+  echo "No se pudo obtener IP en 60s. Revisa con: virsh domifaddr $NAME" >&2
+  echo "Puede que cloud-init tarde más; prueba: ssh $USER_NAME@<ip> en 1-2 min." >&2
+  exit 0
+fi
+
+# ---------------------------- Reserve DHCP IP ------------------------------- #
+# Pin the assigned IP with a static DHCP reservation so it survives reboots.
+MAC=$(virsh dumpxml "$NAME" 2>/dev/null | awk -F"'" '/<mac / {print $2; exit}' | tr 'A-F' 'a-f')
+if [[ -n "$MAC" ]]; then
+  if virsh net-dumpxml "$NET" 2>/dev/null | grep -q "mac='$MAC'"; then
+    echo "Reserva DHCP estática ya existe para $MAC en la red '$NET'."
+  else
+    echo "Reservando IP $IP para $NAME ($MAC) en la red '$NET'..."
+    if virsh net-update "$NET" add ip-dhcp-host \
+        "<host mac='$MAC' name='$NAME' ip='$IP'/>" --live --config >/dev/null 2>&1; then
+      echo "✓ IP reservada: $MAC -> $IP (permanente en reboots)"
+    else
+      echo "Aviso: no se pudo agregar reserva DHCP estática (la IP podría cambiar)." >&2
+    fi
+  fi
+fi
+
+echo ""
+echo "✓ $NAME lista en $IP"
+echo "  ssh $USER_NAME@$IP"
+echo ""
+echo "  Espera ~30s para que cloud-init termine."
 exit 0
