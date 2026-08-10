@@ -55,6 +55,26 @@ Environment variables:
 | `SSH_PUB_KEY` | `~/.ssh/id_ed25519.pub`     | Key injected into VMs  |
 | `VM_USER`     | `alejandro`                 | User created in VMs    |
 
+### `vm-start <name>`
+
+Starts a **shut-off** VM and keeps the IP it had before it was stopped.
+
+It does this by adding a static DHCP reservation (MAC → previous IP) to the
+libvirt `default` network and then starting the VM, so dnsmasq hands out the
+same address. The previous IP is read from the active DHCP leases (or the
+dnsmasq leases file as a fallback).
+
+If the DHCP lease has already expired (VM off for too long), the previous IP
+cannot be recovered, so `vm-start` does nothing and tells you to recreate the
+VM with `vm-destroy` + `vm-create`.
+
+Environment variables:
+
+| Variable      | Default   | Purpose                          |
+| ------------- | --------- | -------------------------------- |
+| `VM_NETWORK`  | `default` | libvirt network to reserve on    |
+| `VM_USER`     | `alejandro` | User printed in the SSH command |
+
 ### `vm-list`
 
 Lists all defined VMs with state, IP and ready-to-paste SSH command.
@@ -82,6 +102,6 @@ docker swarm init --advertise-addr <node1-ip>
 
 ## Notes
 
-- VMs get DHCP addresses on `192.168.122.0/24`; an IP can change if a VM is rebooted (a changed manager IP breaks a Swarm lab — recreate or pin static DHCP leases if you need permanence).
+- VMs get DHCP addresses on `192.168.122.0/24`; an IP can change if a VM is rebooted with `virsh reboot`/`destroy`+`start` (a changed manager IP breaks a Swarm lab — use `vm-start` to preserve the IP, or recreate the VM / pin static DHCP leases if you need permanence).
 - First boot takes ~1–2 minutes while cloud-init installs packages.
 - All VMs are headless (no graphical console needed); inspect one anytime with `virsh console <name>`.

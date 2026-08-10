@@ -8,7 +8,7 @@
 #   make install BIN_DIR=/some/other/bin
 
 BIN_DIR ?= $(HOME)/.local/bin
-SCRIPTS := vm-create vm-destroy vm-list vm-ssh
+SCRIPTS := vm-create vm-destroy vm-list vm-ssh vm-start
 
 .PHONY: all install uninstall
 

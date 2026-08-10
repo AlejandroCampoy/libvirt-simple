@@ -1,0 +1,87 @@
+#!/bin/bash
+# vm-start: arranca una VM apagada conservando la IP que tenía antes
+# Uso: vm-start <name>
+#
+# Funciona añadiendo una reserva DHCP estática (MAC -> IP previa) a la red
+# 'default' de libvirt y arrancando la VM, de modo que dnsmasq entrega la
+# misma IP. Si no se puede recuperar la IP previa (lease caducado), no hace
+# nada e indica cómo recrear la VM.
+
+set -euo pipefail
+
+NAME="${1:?Uso: vm-start <name>}"
+NET="${VM_NETWORK:-default}"
+VM_USER="${VM_USER:-alejandro}"
+
+if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
+  echo "La VM '$NAME' no existe. Usa 'vm-list' para ver las disponibles." >&2
+  exit 1
+fi
+
+STATE=$(virsh domstate "$NAME" 2>/dev/null || echo "?")
+if [[ "$STATE" == "running" ]]; then
+  echo "La VM '$NAME' ya está corriendo." >&2
+  exit 0
+fi
+
+if [[ "$STATE" != "shut off" ]]; then
+  echo "La VM '$NAME' no está apagada (estado: $STATE). Abortando." >&2
+  exit 1
+fi
+
+# MAC de la interfaz de red de la VM (normalizada a minúsculas)
+MAC=$(virsh dumpxml "$NAME" 2>/dev/null | awk -F"'" '/<mac / {print $2; exit}')
+if [[ -z "$MAC" ]]; then
+  echo "No se pudo determinar la MAC de la interfaz de '$NAME'." >&2
+  exit 1
+fi
+MAC=$(echo "$MAC" | tr 'A-F' 'a-f')
+
+# IP previa: primero en lease DHCP activos, luego en el archivo de leases
+IP=$(virsh net-dhcp-leases "$NET" 2>/dev/null \
+        | awk -v mac="$MAC" 'NR>2 && $2==mac {print $4}' \
+        | cut -d/ -f1 | head -1 || true)
+
+if [[ -z "$IP" ]]; then
+  LEASES_FILE="/var/lib/libvirt/dnsmasq/${NET}.leases"
+  if [[ -f "$LEASES_FILE" ]]; then
+    IP=$(sudo awk -v mac="$MAC" '$2==mac {print $3; exit}' "$LEASES_FILE" || true)
+  fi
+fi
+
+if [[ -z "$IP" ]]; then
+  cat >&2 <<EOF
+No se encontró IP previa para '$NAME' (el lease DHCP ha caducado).
+No se puede garantizar la misma IP. Lo recomendable es recrear la VM:
+
+  vm-destroy $NAME && vm-create $NAME 2 2048 20
+EOF
+  exit 1
+fi
+
+# Añadir (si no existe) la reserva DHCP estática en la red 'default'
+if virsh net-dumpxml "$NET" 2>/dev/null | grep -q "mac='$MAC'"; then
+  echo "La reserva estática para $MAC ya existe en la red '$NET'."
+else
+  echo "Añadiendo reserva DHCP estática: $MAC -> $IP en la red '$NET'..."
+  virsh net-update "$NET" add ip-dhcp-host \
+    "<host mac='$MAC' name='$NAME' ip='$IP'/>" --live --config >/dev/null
+fi
+
+echo "Arrancando '$NAME'..."
+virsh start "$NAME"
+
+echo "Esperando a que '$NAME' obtenga su IP..."
+for i in $(seq 1 30); do
+  CURRENT=$(virsh domifaddr "$NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1 || true)
+  if [[ -n "$CURRENT" ]]; then
+    echo ""
+    echo "✓ $NAME arrancada en $CURRENT"
+    echo "  ssh $VM_USER@$CURRENT"
+    exit 0
+  fi
+  sleep 2
+done
+
+echo "No se pudo obtener IP en 60s. Revisa con: virsh domifaddr $NAME" >&2
+exit 1
