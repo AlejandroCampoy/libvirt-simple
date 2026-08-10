@@ -12,9 +12,10 @@ if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
 fi
 
 STATE=$(virsh domstate "$NAME" 2>/dev/null || echo "?")
-if [[ "$STATE" != "running" ]]; then
+RUNNING=$(virsh list --state-running --name 2>/dev/null | grep -Fx "$NAME" || true)
+if [[ -z "$RUNNING" ]]; then
   echo "La VM '$NAME' no está corriendo (estado: $STATE)." >&2
-  echo "Arráncala con: virsh start $NAME" >&2
+  echo "Arráncala con: vm-start $NAME" >&2
   exit 1
 fi
 
