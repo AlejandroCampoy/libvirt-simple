@@ -18,13 +18,16 @@ if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
   exit 1
 fi
 
-STATE=$(virsh domstate "$NAME" 2>/dev/null || echo "?")
-if [[ "$STATE" == "running" ]]; then
+SHUTOFF=$(virsh list --all --state-shutoff --name 2>/dev/null | grep -Fx "$NAME" || true)
+RUNNING=$(virsh list --state-running --name 2>/dev/null | grep -Fx "$NAME" || true)
+
+if [[ -n "$RUNNING" ]]; then
   echo "La VM '$NAME' ya está corriendo." >&2
   exit 0
 fi
 
-if [[ "$STATE" != "shut off" ]]; then
+if [[ -z "$SHUTOFF" ]]; then
+  STATE=$(virsh domstate "$NAME" 2>/dev/null || echo "?")
   echo "La VM '$NAME' no está apagada (estado: $STATE). Abortando." >&2
   exit 1
 fi
