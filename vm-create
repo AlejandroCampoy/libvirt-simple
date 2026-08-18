@@ -1,16 +1,42 @@
 #!/bin/bash
-# vm-create: crea una VM Ubuntu 24.04 headless con cloud-init y SSH key inyectada
-# Uso: vm-create <name> [vcpus] [memory_mb] [disk_gb]
+# vm-create: crea VMs Ubuntu 24.04 headless con cloud-init y SSH key inyectada
+# Uso: vm-create <name...> [vcpus] [memory_mb] [disk_gb]
 # Ejemplo: vm-create node1 2 2048 20
-#          vm-create node2 2 2048 20
+#          vm-create node1 node2 node3 2 2048 20
+#
+# Los argumentos numéricos al final se interpretan como specs compartidas
+# (vcpus, memory_mb, disk_gb, en ese orden); el resto son nombres de VM.
 
 set -euo pipefail
 
-# ---------------------------- Args & defaults ---------------------------- #
-NAME="${1:?Uso: vm-create <name> [vcpus] [memory_mb] [disk_gb]}"
-VCPUS="${2:-2}"
-MEMORY="${3:-2048}"
-DISK_GB="${4:-20}"
+# ---------------------------- Parse args ------------------------------- #
+if [[ $# -lt 1 ]]; then
+  echo "Uso: vm-create <name...> [vcpus] [memory_mb] [disk_gb]" >&2
+  exit 1
+fi
+
+ALL=("$@")
+# Contar specs numéricas al final (máx 3, dejando al menos 1 nombre)
+K=0
+for (( i=${#ALL[@]}-1; i>=1 && K<3; i-- )); do
+  [[ "${ALL[i]}" =~ ^[0-9]+$ ]] || break
+  K=$((K+1))
+done
+N=$(( ${#ALL[@]} - K ))
+NAMES=("${ALL[@]:0:N}")
+SPECS=("${ALL[@]:N}")
+
+VCPUS="${SPECS[0]:-2}"
+MEMORY="${SPECS[1]:-2048}"
+DISK_GB="${SPECS[2]:-20}"
+
+for n in "${NAMES[@]}"; do
+  if [[ "$n" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: '$n' es numérico; las specs van DESPUÉS de los nombres." >&2
+    echo "Uso: vm-create <name...> [vcpus] [memory_mb] [disk_gb]" >&2
+    exit 1
+  fi
+done
 
 # ---------------------------- Config paths ------------------------------- #
 IMG_DIR="/var/lib/libvirt/images"
@@ -21,12 +47,12 @@ USER_NAME="${VM_USER:-alejandro}"
 NET="${VM_NETWORK:-default}"
 
 # ---------------------------- Preflight checks --------------------------- #
-if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
-  : # OK, no existe
-else
-  echo "ERROR: La VM '$NAME' ya existe. Usa 'vm-destroy $NAME' primero." >&2
-  exit 1
-fi
+for n in "${NAMES[@]}"; do
+  if virsh dominfo "$n" >/dev/null 2>&1; then
+    echo "ERROR: La VM '$n' ya existe. Usa 'vm-destroy $n' primero." >&2
+    exit 1
+  fi
+done
 
 if [[ ! -f "$SSH_PUB_KEY" ]]; then
   echo "ERROR: No se encontró clave SSH pública en $SSH_PUB_KEY" >&2
@@ -40,20 +66,22 @@ if [[ ! -f "$BASE_IMG" ]]; then
   sudo chown libvirt-qemu:libvirt-qemu "$BASE_IMG"
 fi
 
-# ---------------------------- Create disk (copy-on-write) --------------- #
-DISK="$IMG_DIR/${NAME}.qcow2"
-echo "Creando disco para $NAME ($DISK_GB GB)..."
-sudo cp --reflink=auto "$BASE_IMG" "$DISK"
-sudo chown libvirt-qemu:libvirt-qemu "$DISK"
-sudo qemu-img resize "$DISK" "${DISK_GB}G"
+# ---------------------------- Create one VM ----------------------------- #
+create_vm() {
+  local NAME="$1"
+  local DISK="$IMG_DIR/${NAME}.qcow2"
+  local SEED="$IMG_DIR/${NAME}-seed.iso"
+  local TDIR PUBKEY IP="" MAC i
 
-# ---------------------------- Create cloud-init seed ------------------- #
-TMPDIR=$(mktemp -d)
-trap 'rm -rf "$TMPDIR"' EXIT
+  echo "Creando disco para $NAME ($DISK_GB GB)..."
+  sudo cp --reflink=auto "$BASE_IMG" "$DISK" || return 1
+  sudo chown libvirt-qemu:libvirt-qemu "$DISK" || return 1
+  sudo qemu-img resize "$DISK" "${DISK_GB}G" || return 1
 
-PUBKEY=$(cat "$SSH_PUB_KEY")
+  TDIR=$(mktemp -d)
+  PUBKEY=$(cat "$SSH_PUB_KEY")
 
-cat > "$TMPDIR/user-data" <<EOF
+  cat > "$TDIR/user-data" <<EOF
 #cloud-config
 users:
   - name: $USER_NAME
@@ -77,68 +105,80 @@ runcmd:
   - systemctl enable --now qemu-guest-agent
 EOF
 
-cat > "$TMPDIR/meta-data" <<EOF
+  cat > "$TDIR/meta-data" <<EOF
 instance-id: $NAME
 local-hostname: $NAME
 EOF
 
-# Crear ISO seed cloud-init con xorriso
-SEED="$IMG_DIR/${NAME}-seed.iso"
-SEED_TMP="$TMPDIR/${NAME}-seed.iso"
-xorriso -as mkisofs -rock -joliet -volid cidata \
-  -output "$SEED_TMP" \
-  "$TMPDIR/user-data" "$TMPDIR/meta-data" 2>&1 | tail -1
-sudo cp "$SEED_TMP" "$SEED"
-sudo chown libvirt-qemu:libvirt-qemu "$SEED"
-
-# ---------------------------- Launch VM ------------------------------- #
-echo "Lanzando VM '$NAME'..."
-virt-install \
-  --name "$NAME" \
-  --os-variant ubuntu24.04 \
-  --vcpus "$VCPUS" --memory "$MEMORY" \
-  --disk "path=$DISK,bus=virtio" \
-  --disk "path=$SEED,device=cdrom" \
-  --network network="$NET" \
-  --import --noautoconsole
-
-# ---------------------------- Show IP ------------------------------- #
-echo ""
-echo "VM '$NAME' arrancando. Esperando IP..."
-for i in $(seq 1 30); do
-  IP=$(virsh domifaddr "$NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1 || true)
-  if [[ -n "$IP" ]]; then
-    break
+  # Crear ISO seed cloud-init con xorriso
+  if ! xorriso -as mkisofs -rock -joliet -volid cidata \
+    -output "$TDIR/${NAME}-seed.iso" \
+    "$TDIR/user-data" "$TDIR/meta-data" >/dev/null 2>&1; then
+    echo "ERROR: falló la creación del seed ISO para '$NAME'." >&2
+    rm -rf "$TDIR"
+    return 1
   fi
-  sleep 2
-done
+  sudo cp "$TDIR/${NAME}-seed.iso" "$SEED" || { rm -rf "$TDIR"; return 1; }
+  sudo chown libvirt-qemu:libvirt-qemu "$SEED" || { rm -rf "$TDIR"; return 1; }
+  rm -rf "$TDIR"
 
-if [[ -z "$IP" ]]; then
-  echo "No se pudo obtener IP en 60s. Revisa con: virsh domifaddr $NAME" >&2
-  echo "Puede que cloud-init tarde más; prueba: ssh $USER_NAME@<ip> en 1-2 min." >&2
-  exit 0
-fi
+  echo "Lanzando VM '$NAME'..."
+  if ! virt-install \
+    --name "$NAME" \
+    --os-variant ubuntu24.04 \
+    --vcpus "$VCPUS" --memory "$MEMORY" \
+    --disk "path=$DISK,bus=virtio" \
+    --disk "path=$SEED,device=cdrom" \
+    --network network="$NET" \
+    --import --noautoconsole; then
+    echo "ERROR: falló virt-install para '$NAME'." >&2
+    return 1
+  fi
 
-# ---------------------------- Reserve DHCP IP ------------------------------- #
-# Pin the assigned IP with a static DHCP reservation so it survives reboots.
-MAC=$(virsh dumpxml "$NAME" 2>/dev/null | awk -F"'" '/<mac / {print $2; exit}' | tr 'A-F' 'a-f')
-if [[ -n "$MAC" ]]; then
-  if virsh net-dumpxml "$NET" 2>/dev/null | grep -q "mac='$MAC'"; then
-    echo "Reserva DHCP estática ya existe para $MAC en la red '$NET'."
-  else
-    echo "Reservando IP $IP para $NAME ($MAC) en la red '$NET'..."
-    if virsh net-update "$NET" add ip-dhcp-host \
-        "<host mac='$MAC' name='$NAME' ip='$IP'/>" --live --config >/dev/null 2>&1; then
-      echo "✓ IP reservada: $MAC -> $IP (permanente en reboots)"
+  echo ""
+  echo "VM '$NAME' arrancando. Esperando IP..."
+  for i in $(seq 1 30); do
+    IP=$(virsh domifaddr "$NAME" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1 || true)
+    if [[ -n "$IP" ]]; then
+      break
+    fi
+    sleep 2
+  done
+
+  if [[ -z "$IP" ]]; then
+    echo "No se pudo obtener IP en 60s. Revisa con: virsh domifaddr $NAME" >&2
+    echo "Puede que cloud-init tarde más; prueba: ssh $USER_NAME@<ip> en 1-2 min." >&2
+    return 0
+  fi
+
+  # Pin the assigned IP with a static DHCP reservation so it survives reboots.
+  MAC=$(virsh dumpxml "$NAME" 2>/dev/null | awk -F"'" '/<mac / {print $2; exit}' | tr 'A-F' 'a-f')
+  if [[ -n "$MAC" ]]; then
+    if virsh net-dumpxml "$NET" 2>/dev/null | grep -q "mac='$MAC'"; then
+      echo "Reserva DHCP estática ya existe para $MAC en la red '$NET'."
     else
-      echo "Aviso: no se pudo agregar reserva DHCP estática (la IP podría cambiar)." >&2
+      echo "Reservando IP $IP para $NAME ($MAC) en la red '$NET'..."
+      if virsh net-update "$NET" add ip-dhcp-host \
+          "<host mac='$MAC' name='$NAME' ip='$IP'/>" --live --config >/dev/null 2>&1; then
+        echo "✓ IP reservada: $MAC -> $IP (permanente en reboots)"
+      else
+        echo "Aviso: no se pudo agregar reserva DHCP estática (la IP podría cambiar)." >&2
+      fi
     fi
   fi
-fi
 
-echo ""
-echo "✓ $NAME lista en $IP"
-echo "  ssh $USER_NAME@$IP"
-echo ""
-echo "  Espera ~30s para que cloud-init termine."
-exit 0
+  echo ""
+  echo "✓ $NAME lista en $IP"
+  echo "  ssh $USER_NAME@$IP"
+  echo ""
+  echo "  Espera ~30s para que cloud-init termine."
+  return 0
+}
+
+FAILED=0
+for NAME in "${NAMES[@]}"; do
+  echo "=== $NAME ==="
+  create_vm "$NAME" || FAILED=1
+done
+
+exit "$FAILED"

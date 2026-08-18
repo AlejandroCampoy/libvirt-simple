@@ -1,35 +1,54 @@
 #!/bin/bash
-# vm-destroy: borra una VM y todos sus discos
-# Uso: vm-destroy <name>
+# vm-destroy: borra VMs y todos sus discos
+# Uso: vm-destroy <name> [name...]
 
 set -euo pipefail
 
-NAME="${1:?Uso: vm-destroy <name>}"
-NET="${VM_NETWORK:-default}"
-
-if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
-  echo "La VM '$NAME' no existe." >&2
+if [[ $# -lt 1 ]]; then
+  echo "Uso: vm-destroy <name> [name...]" >&2
   exit 1
 fi
 
-# Recoger la MAC antes de undefine (desaparece con el dominio)
-MAC=$(virsh dumpxml "$NAME" 2>/dev/null | awk -F"'" '/<mac / {print $2; exit}' | tr 'A-F' 'a-f' || true)
+NET="${VM_NETWORK:-default}"
 
-echo "Deteniendo '$NAME'..."
-virsh destroy "$NAME" 2>/dev/null || true
+destroy_vm() {
+  local NAME="$1"
+  local MAC SEED
 
-echo "Eliminando VM y discos..."
-virsh undefine "$NAME" --remove-all-storage 2>/dev/null || true
+  if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
+    echo "La VM '$NAME' no existe." >&2
+    return 1
+  fi
 
-# Limpiar seed ISO residual si existe
-SEED="/var/lib/libvirt/images/${NAME}-seed.iso"
-[[ -f "$SEED" ]] && sudo rm -f "$SEED"
+  # Recoger la MAC antes de undefine (desaparece con el dominio)
+  MAC=$(virsh dumpxml "$NAME" 2>/dev/null | awk -F"'" '/<mac / {print $2; exit}' | tr 'A-F' 'a-f' || true)
 
-# Eliminar la reserva DHCP estática de la red, si existe
-if [[ -n "$MAC" ]] && virsh net-dumpxml "$NET" 2>/dev/null | grep -q "mac='$MAC'"; then
-  echo "Eliminando reserva DHCP estática para $MAC de la red '$NET'..."
-  virsh net-update "$NET" delete ip-dhcp-host \
-    "<host mac='$MAC'/>" --live --config >/dev/null 2>&1 || true
-fi
+  echo "Deteniendo '$NAME'..."
+  virsh destroy "$NAME" 2>/dev/null || true
 
-echo "✓ '$NAME' eliminada."
+  echo "Eliminando VM y discos..."
+  virsh undefine "$NAME" --remove-all-storage 2>/dev/null || true
+
+  # Limpiar seed ISO residual si existe
+  SEED="/var/lib/libvirt/images/${NAME}-seed.iso"
+  if [[ -f "$SEED" ]]; then
+    sudo rm -f "$SEED" || true
+  fi
+
+  # Eliminar la reserva DHCP estática de la red, si existe
+  if [[ -n "$MAC" ]] && virsh net-dumpxml "$NET" 2>/dev/null | grep -q "mac='$MAC'"; then
+    echo "Eliminando reserva DHCP estática para $MAC de la red '$NET'..."
+    virsh net-update "$NET" delete ip-dhcp-host \
+      "<host mac='$MAC'/>" --live --config >/dev/null 2>&1 || true
+  fi
+
+  echo "✓ '$NAME' eliminada."
+  return 0
+}
+
+FAILED=0
+for NAME in "$@"; do
+  destroy_vm "$NAME" || FAILED=1
+done
+
+exit "$FAILED"
