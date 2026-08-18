@@ -1,0 +1,94 @@
+#!/bin/bash
+# vm-stop: apaga VMs de forma limpia (ACPI) y espera a que se apaguen
+# Uso: vm-stop [--force] <name> [name...]
+#
+# Envía la señal de apagado a todas las VMs primero (se apagan en paralelo)
+# y después espera hasta 60s a que lleguen al estado 'shut off', para que sea
+# seguro apagar el host después. --force usa 'virsh destroy' (apagado brusco,
+# como quitar el enchufe) para VMs que no responden.
+
+set -euo pipefail
+
+FORCE=0
+if [[ "${1:-}" == "--force" ]]; then
+  FORCE=1
+  shift
+fi
+
+if [[ $# -lt 1 ]]; then
+  echo "Uso: vm-stop [--force] <name> [name...]" >&2
+  exit 1
+fi
+
+TIMEOUT=60
+FAILED=0
+TARGETS=()
+
+for NAME in "$@"; do
+  if ! virsh dominfo "$NAME" >/dev/null 2>&1; then
+    echo "La VM '$NAME' no existe. Usa 'vm-list' para ver las disponibles." >&2
+    FAILED=1
+    continue
+  fi
+
+  SHUTOFF=$(virsh list --all --state-shutoff --name 2>/dev/null | grep -Fx "$NAME" || true)
+  RUNNING=$(virsh list --state-running --name 2>/dev/null | grep -Fx "$NAME" || true)
+
+  if [[ -n "$SHUTOFF" ]]; then
+    echo "La VM '$NAME' ya está apagada."
+    continue
+  fi
+
+  if [[ -z "$RUNNING" ]]; then
+    STATE=$(virsh domstate "$NAME" 2>/dev/null || echo "?")
+    echo "La VM '$NAME' no está corriendo (estado: $STATE)." >&2
+    FAILED=1
+    continue
+  fi
+
+  if [[ "$FORCE" -eq 1 ]]; then
+    echo "Apagando '$NAME' a la fuerza (virsh destroy)..."
+    if virsh destroy "$NAME" >/dev/null; then
+      echo "✓ $NAME apagada (forzado)."
+    else
+      echo "ERROR: no se pudo forzar el apagado de '$NAME'." >&2
+      FAILED=1
+    fi
+  else
+    echo "Enviando apagado limpio (ACPI) a '$NAME'..."
+    if virsh shutdown "$NAME" >/dev/null; then
+      TARGETS+=("$NAME")
+    else
+      echo "ERROR: no se pudo enviar el apagado a '$NAME'." >&2
+      FAILED=1
+    fi
+  fi
+done
+
+# Esperar a que las VMs con apagado limpio lleguen a 'shut off'
+if [[ ${#TARGETS[@]} -gt 0 ]]; then
+  echo "Esperando a que se apaguen (${TIMEOUT}s máx)..."
+  PENDING=("${TARGETS[@]}")
+  ELAPSED=0
+  while [[ ${#PENDING[@]} -gt 0 && $ELAPSED -lt $TIMEOUT ]]; do
+    sleep 2
+    ELAPSED=$((ELAPSED + 2))
+    STILL=()
+    for NAME in "${PENDING[@]}"; do
+      if virsh list --all --state-shutoff --name 2>/dev/null | grep -Fxq "$NAME"; then
+        echo "✓ $NAME apagada."
+      else
+        STILL+=("$NAME")
+      fi
+    done
+    PENDING=("${STILL[@]}")
+  done
+
+  if [[ ${#PENDING[@]} -gt 0 ]]; then
+    echo "No se apagaron en ${TIMEOUT}s: ${PENDING[*]}" >&2
+    echo "Puedes forzar el apagado con: vm-stop --force ${PENDING[*]}" >&2
+    FAILED=1
+  fi
+fi
+
+exit "$FAILED"
